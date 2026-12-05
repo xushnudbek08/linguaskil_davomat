@@ -1,0 +1,93 @@
+{% extends "uzdavomat/base.html" %}
+{% block content %}
+{% if not data %}
+  <div class="bg-[#141827] border border-slate-800 rounded-2xl p-10 text-center max-w-lg mx-auto mt-10">
+    <h2 class="text-xl font-bold mb-2">Ma'lumotlar hali yuklanmagan</h2>
+    <p class="text-sm text-slate-400 mb-6">Avval Integratsiya bo‘limidan kengaytmani ulang, so‘ng yuqoridagi <b>↻ Sinxronlash</b> tugmasini bosing.</p>
+    <a href="{% url 'integration' %}" class="inline-block px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-medium">Integratsiyaga o‘tish</a>
+  </div>
+{% else %}
+  <!-- 4 ta asosiy karta -->
+  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+    <div class="bg-[#141827] border border-slate-800 rounded-2xl p-5">
+      <div class="text-xs text-slate-400 mb-1">Hozirgacha ishlangan (100%)</div>
+      <div class="text-2xl font-bold text-white">{{ data.summary.current_fmt }} so‘m</div>
+      <div class="text-xs text-emerald-400 mt-2">Davomat: {{ data.summary.attendance_rate }}% ({{ data.summary.present }} dars)</div>
+    </div>
+
+    <div class="bg-[#141827] border border-slate-800 rounded-2xl p-5">
+      <div class="text-xs text-slate-400 mb-1">Davlat subsidiyasi (80%)</div>
+      <div class="text-2xl font-bold text-emerald-400">{{ data.summary.gov_80_fmt }} so‘m</div>
+      <div class="text-xs text-slate-500 mt-2">Prognoz (80%): {{ data.summary.forecast_gov_80_fmt }} so‘m</div>
+    </div>
+
+    <div class="bg-[#141827] border border-slate-800 rounded-2xl p-5">
+      <div class="text-xs text-slate-400 mb-1">Ota-ona to‘lovi (20%)</div>
+      <div class="text-2xl font-bold text-indigo-400">{{ data.summary.parent_20_fmt }} so‘m</div>
+      <div class="text-xs text-slate-500 mt-2">Prognoz (20%): {{ data.summary.forecast_parent_20_fmt }} so‘m</div>
+    </div>
+
+    <div class="bg-[#141827] border border-slate-800 rounded-2xl p-5">
+      <div class="text-xs text-slate-400 mb-1">Yo‘qotilgan (Ushlab qolingan)</div>
+      <div class="text-2xl font-bold text-rose-400">{{ data.summary.lost_fmt }} so‘m</div>
+      <div class="text-xs text-slate-500 mt-2">Kelmagan: {{ data.summary.absent }} ta dars</div>
+    </div>
+  </div>
+
+  <!-- Kutilayotgan subsidiya banneri -->
+  <div class="bg-[#141827] border border-slate-800 rounded-2xl p-6 mb-6">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+      <div class="text-sm font-semibold text-slate-300">Bu oy kutilayotgan jami subsidiya • {{ data.month_name }}</div>
+      <span class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400">Tarif: 848 000 so‘m / bola</span>
+    </div>
+    <div class="text-3xl font-extrabold text-white mb-2">{{ data.summary.forecast_fmt }} so‘m</div>
+    <div class="text-xs text-slate-400">
+      Davlat 80%: <b class="text-emerald-400">{{ data.summary.forecast_gov_80_fmt }} so‘m</b> •
+      Ota-ona 20%: <b class="text-indigo-400">{{ data.summary.forecast_parent_20_fmt }} so‘m</b> •
+      Maksimal 100% fond: <b class="text-slate-200">{{ data.summary.full_potential_fmt }} so‘m</b>
+    </div>
+  </div>
+
+  <!-- To'garaklar kesimida batafsil -->
+  <div class="bg-[#141827] border border-slate-800 rounded-2xl p-6">
+    <div class="flex items-center justify-between mb-4">
+      <h3 class="text-base font-bold">To‘garaklar kesimida subsidiya (848 000 so‘m / bola)</h3>
+      <a href="{% url 'fanlar' %}" class="text-xs text-indigo-400 hover:underline">Barcha fanlar →</a>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-xs text-left">
+        <thead>
+          <tr class="border-b border-slate-800 text-slate-400">
+            <th class="py-2.5 px-2">To‘garak</th>
+            <th class="py-2.5 px-2 text-center">O‘quvchilar</th>
+            <th class="py-2.5 px-2 text-center">Davomat</th>
+            <th class="py-2.5 px-2 text-right">To‘liq fond (100%)</th>
+            <th class="py-2.5 px-2 text-right">Ishlangan (100%)</th>
+            <th class="py-2.5 px-2 text-right text-emerald-400">Davlat (80%)</th>
+            <th class="py-2.5 px-2 text-right text-indigo-400">Ota-ona (20%)</th>
+            <th class="py-2.5 px-2 text-right text-rose-400">Yo‘qotilgan</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-800/60">
+          {% for c in data.clubs %}
+          <tr class="hover:bg-slate-800/40">
+            <td class="py-3 px-2 font-semibold">
+              <a href="{% url 'davomat' %}?fan={{ c.name|urlencode }}" class="text-white hover:text-indigo-400">
+                {{ c.name }}
+              </a>
+            </td>
+            <td class="py-3 px-2 text-center">{{ c.students_count }} nafar</td>
+            <td class="py-3 px-2 text-center">{{ c.rate }}%</td>
+            <td class="py-3 px-2 text-right font-mono text-slate-400">{{ c.full_tariff_fmt }}</td>
+            <td class="py-3 px-2 text-right font-mono font-semibold">{{ c.current_fmt }}</td>
+            <td class="py-3 px-2 text-right font-mono text-emerald-400">{{ c.gov_80_fmt }}</td>
+            <td class="py-3 px-2 text-right font-mono text-indigo-400">{{ c.parent_20_fmt }}</td>
+            <td class="py-3 px-2 text-right font-mono text-rose-400">{{ c.lost_fmt }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}

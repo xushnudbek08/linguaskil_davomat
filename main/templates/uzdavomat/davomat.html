@@ -1,0 +1,107 @@
+{% extends "uzdavomat/base.html" %}
+{% block content %}
+<div class="bg-[#141827] border border-slate-800 rounded-2xl p-5">
+  <!-- Yuqori boshqaruv paneli -->
+  <div class="flex flex-wrap items-center justify-between gap-4 mb-4">
+    <div class="flex items-center gap-3">
+      <a href="{% url 'fanlar' %}" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200">
+        ← Fanlar
+      </a>
+      <div>
+        <h2 class="text-lg font-bold">
+          {% if selected_fan %}
+            {{ selected_fan }} — 30 kunlik davomat
+          {% else %}
+            Barcha fanlar — 30 kunlik davomat
+          {% endif %}
+        </h2>
+        <p class="text-xs text-slate-400">Ko‘rsatilmoqda: {{ filtered_items|length }} ta o‘quvchi</p>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-4 text-xs">
+      <span class="text-emerald-400">✓ Kelgan (2)</span>
+      <span class="text-rose-400">✕ Kelmagan (1)</span>
+      <span class="text-indigo-400">• Kelgusi (3)</span>
+      <span class="text-amber-400">— O‘tilmagan (0)</span>
+    </div>
+  </div>
+
+  <!-- Fanlarni 1 bosishda almashtirish tugmalari -->
+  {% if data and data.clubs %}
+  <div class="flex flex-wrap items-center gap-2 mb-4 pb-4 border-b border-slate-800/80">
+    <a href="{% url 'davomat' %}"
+       class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if not selected_fan %}bg-indigo-600 text-white{% else %}bg-slate-800/80 text-slate-300 hover:bg-slate-700{% endif %}">
+      Barchasi ({{ data.items|length }})
+    </a>
+    {% for c in data.clubs %}
+      <a href="{% url 'davomat' %}?fan={{ c.name|urlencode }}"
+         class="px-3 py-1.5 rounded-lg text-xs font-medium transition {% if selected_fan == c.name %}bg-indigo-600 text-white{% else %}bg-slate-800/80 text-slate-300 hover:bg-slate-700{% endif %}">
+        {{ c.name }} ({{ c.students_count }})
+      </a>
+    {% endfor %}
+
+    <input type="text" id="studentSearch" placeholder="O‘quvchi ismini qidirish..."
+           class="ml-auto px-3 py-1.5 rounded-lg bg-[#0d101b] border border-slate-700 text-xs text-white outline-none focus:border-indigo-500 w-56" />
+  </div>
+  {% endif %}
+
+  {% if filtered_items %}
+  <div class="overflow-x-auto">
+    <table id="attendanceTable" class="w-full text-xs text-left border-collapse">
+      <thead>
+        <tr class="border-b border-slate-800 text-slate-400">
+          <th class="py-2.5 px-3 sticky left-0 bg-[#141827]">O‘quvchi</th>
+          {% if not selected_fan %}
+            <th class="py-2.5 px-3">Fan</th>
+          {% endif %}
+          {% for d in day_numbers %}
+            <th class="py-2.5 px-1.5 text-center">{{ d }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-800/60">
+        {% for row in filtered_items %}
+        <tr class="hover:bg-slate-800/30 student-row">
+          <td class="py-2 px-3 font-medium whitespace-nowrap sticky left-0 bg-[#141827] student-name">{{ row.full_name }}</td>
+          {% if not selected_fan %}
+            <td class="py-2 px-3 text-slate-400 whitespace-nowrap">{{ row.club }}</td>
+          {% endif %}
+          {% for day in row.days %}
+            <td class="py-2 px-1 text-center">
+              {% if day.attendanceStatus == 2 %}
+                <span class="inline-block w-5 h-5 leading-5 rounded bg-emerald-500/20 text-emerald-400 font-bold">✓</span>
+              {% elif day.attendanceStatus == 1 %}
+                <span class="inline-block w-5 h-5 leading-5 rounded bg-rose-500/20 text-rose-400 font-bold">✕</span>
+              {% elif day.attendanceStatus == 3 %}
+                <span class="inline-block w-5 h-5 leading-5 rounded bg-indigo-500/20 text-indigo-400">•</span>
+              {% elif day.attendanceStatus == 0 %}
+                <span class="text-amber-500">—</span>
+              {% else %}
+                <span class="text-slate-700">·</span>
+              {% endif %}
+            </td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="text-sm text-slate-400">Avval yuqoridagi <b>↻ Sinxronlash</b> tugmasini bosing.</p>
+  {% endif %}
+</div>
+
+<script>
+  const searchInput = document.getElementById("studentSearch");
+  if (searchInput) {
+    searchInput.addEventListener("input", (e) => {
+      const q = e.target.value.toLowerCase().trim();
+      document.querySelectorAll(".student-row").forEach((tr) => {
+        const name = tr.querySelector(".student-name").textContent.toLowerCase();
+        tr.style.display = name.includes(q) ? "" : "none";
+      });
+    });
+  }
+</script>
+{% endblock %}

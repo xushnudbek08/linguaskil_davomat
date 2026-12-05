@@ -1,0 +1,64 @@
+{% extends "uzdavomat/base.html" %}
+{% block content %}
+<div class="max-w-4xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-6">
+  <!-- Chap karta: Ulash kodi -->
+  <div class="bg-[#141827] border border-slate-800 rounded-2xl p-6">
+    <h2 class="text-lg font-bold mb-2">Chrome Extension orqali ulash</h2>
+    <p class="text-sm text-slate-400 mb-6">
+      1. Brauzerda <a href="https://kelajak.uzedu.uz/admin/" target="_blank" class="text-indigo-400 underline">kelajak.uzedu.uz/admin/</a> sahifasini oching.<br>
+      2. Yuqori o‘ng burchakdagi <b>U</b> kengaytmasini bosing.<br>
+      3. Pastdagi 8 xonali kodni kiritib <b>Ulash</b> tugmasini bosing.
+    </p>
+
+    <div class="bg-white text-slate-900 rounded-xl p-6 text-center mb-4">
+      <div class="text-xs uppercase tracking-wider text-slate-500 mb-1">Sizning ulash kodingiz</div>
+      <div class="text-3xl font-mono font-extrabold tracking-widest">{{ filial.pair_code }}</div>
+    </div>
+
+    <form method="POST">
+      {% csrf_token %}
+      <button type="submit" name="new_code" value="1" class="w-full py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-medium">
+        Yangi kod yaratish
+      </button>
+    </form>
+  </div>
+
+  <!-- O'ng karta: Holat -->
+  <div class="bg-[#141827] border border-slate-800 rounded-2xl p-6 flex flex-col justify-between">
+    <div>
+      <h2 class="text-lg font-bold mb-2">Ulanish holati</h2>
+      {% if is_connected %}
+        <div class="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-sm mb-4">
+          Token muvaffaqiyatli qabul qilingan. Endi yuqoridagi <b>Sinxronlash</b> tugmasini bosib barcha ma’lumotlarni yuklashingiz mumkin.
+        </div>
+      {% else %}
+        <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-sm mb-4">
+          Hali token yuborilmagan. Kengaytma sozlamasida server manzili <b>http://127.0.0.1:8000</b> ekanini tekshiring.
+        </div>
+      {% endif %}
+    </div>
+    <div class="mt-4 pt-4 border-t border-slate-800">
+  <h3 class="text-sm font-bold mb-1">Telegram Face-ID eslatmalar boti</h3>
+  {% if filial.telegram_chat_id %}
+    <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs mb-3">
+      ✅ Telegram ulangan (Chat ID: <code>{{ filial.telegram_chat_id }}</code>)
+    </div>
+  {% else %}
+    <p class="text-xs text-slate-400 mb-3">
+      Dars boshlangan vaqtda Face-ID dan o‘tmagan o‘quvchilar ro‘yxatini olish uchun botni ulang:
+    </p>
+  {% endif %}
+  <a href="https://t.me/SIZNING_BOT_USERNAME?start={{ filial.pair_code }}" target="_blank"
+     class="block w-full text-center py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold">
+    ✈️ Telegram botni ulash (1 bosishda)
+  </a>
+</div>
+    <form method="POST" action="{% url 'sync' %}">
+      {% csrf_token %}
+      <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold">
+        Ma'lumotlarni hozir sinxronlash
+      </button>
+    </form>
+  </div>
+</div>
+{% endblock %}

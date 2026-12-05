@@ -1,0 +1,80 @@
+{% extends "uzdavomat/base.html" %}
+{% block content %}
+<div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+  <div>
+    <h1 class="text-2xl font-bold">Xodimlar</h1>
+    <p class="text-sm text-slate-400">Menejerlar, administratorlar va o‘qituvchilar. Ular o‘z telefon raqami bilan kiradi.</p>
+  </div>
+  <a href="{% url 'user_create' %}" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold">
+    + Xodim qo‘shish
+  </a>
+</div>
+
+<!-- Qidiruv va rol filtri -->
+<form method="GET" class="bg-[#141827] border border-slate-800 rounded-2xl p-4 mb-5 flex flex-wrap gap-3">
+  <input type="text" name="q" value="{{ q }}" placeholder="Ism yoki telefon bo‘yicha qidirish"
+         class="flex-1 min-w-[220px] px-4 py-2.5 rounded-xl bg-[#0d101b] border border-slate-800 text-sm text-white outline-none focus:border-indigo-500" />
+
+  <select name="role" onchange="this.form.submit()"
+          class="px-4 py-2.5 rounded-xl bg-[#0d101b] border border-slate-800 text-sm text-slate-200 outline-none">
+    <option value="">Barcha rollar</option>
+    <option value="owner" {% if role_filter == 'owner' %}selected{% endif %}>Markaz egasi</option>
+    <option value="manager" {% if role_filter == 'manager' %}selected{% endif %}>Menejer</option>
+    <option value="admin" {% if role_filter == 'admin' %}selected{% endif %}>Administrator</option>
+    <option value="teacher" {% if role_filter == 'teacher' %}selected{% endif %}>O‘qituvchi</option>
+  </select>
+</form>
+
+<!-- Xodimlar jadvali -->
+<div class="bg-[#141827] border border-slate-800 rounded-2xl overflow-hidden">
+  <table class="w-full text-sm text-left">
+    <thead>
+      <tr class="border-b border-slate-800 text-xs text-slate-400 uppercase">
+        <th class="py-3.5 px-5">F.I.SH.</th>
+        <th class="py-3.5 px-4">Rol</th>
+        <th class="py-3.5 px-4">Filial</th>
+        <th class="py-3.5 px-4">Oxirgi kirish</th>
+        <th class="py-3.5 px-5 text-right"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-800/70">
+      {% for s in staff_list %}
+      <tr class="hover:bg-slate-800/30">
+        <td class="py-3.5 px-5 flex items-center gap-3">
+          <div class="w-9 h-9 rounded-full bg-slate-800 flex items-center justify-center text-xs font-bold text-indigo-300">
+            {{ s.initials }}
+          </div>
+          <div>
+            <div class="font-semibold text-white">
+              {{ s.full_name }}
+              {% if s.user_id == request.user.id %}<span class="text-xs text-slate-400 font-normal">(siz)</span>{% endif %}
+            </div>
+            <div class="text-xs text-slate-400">{{ s.phone }}</div>
+          </div>
+        </td>
+        <td class="py-3.5 px-4">
+          {% if s.role == 'owner' %}
+            <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Markaz egasi</span>
+          {% elif s.role == 'manager' %}
+            <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">Menejer</span>
+          {% elif s.role == 'admin' %}
+            <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Administrator</span>
+          {% else %}
+            <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-slate-700/60 text-slate-300">O‘qituvchi</span>
+          {% endif %}
+        </td>
+        <td class="py-3.5 px-4 text-slate-300">
+          {% if s.filial %}{{ s.filial.name }}{% else %}Barcha filiallar{% endif %}
+        </td>
+        <td class="py-3.5 px-4 text-xs text-slate-400">
+          {% if s.user.last_login %}{{ s.user.last_login|timesince }} oldin{% else %}hech qachon{% endif %}
+        </td>
+        <td class="py-3.5 px-5 text-right">
+          <a href="{% url 'user_edit' s.id %}" class="text-xs text-slate-300 hover:text-white">✎ Tahrirlash</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
