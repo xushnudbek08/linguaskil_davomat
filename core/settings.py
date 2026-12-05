@@ -9,7 +9,8 @@ https://docs.djangoproject.com/en/5.2/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
-
+import os
+from pathlib import Path
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -25,9 +26,14 @@ SECRET_KEY = 'django-insecure-9#iyo%x8kss9tw__(tkca&j!ew5(p^-c6s-x)nco31ro#o=**c
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ["*"]
 
-
+CSRF_TRUSTED_ORIGINS = [
+    "https://app-6b13bbe7.deploy.meerasolution.com",
+    "http://app-6b13bbe7.deploy.meerasolution.com",
+]
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+STATIC_ROOT = os.path.join(BASE_DIR, "staticfiles")
 # Application definition
 
 INSTALLED_APPS = [
@@ -68,12 +74,11 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'core.wsgi.application'
-STATIC_ROOT = BASE_DIR / "staticfiles"
+
 
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
-import os
-from pathlib import Path
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = Path("/app/data") if Path("/app/data").exists() else BASE_DIR
 
