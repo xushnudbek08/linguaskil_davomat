@@ -1,21 +1,155 @@
+import json
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from django.conf import settings
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from main.models import Filial
+
+TZ = ZoneInfo("Asia/Tashkent")
+
+
+def get_snapshot_path() -> Path:
+    data_dir = Path("/app/data")
+    if data_dir.exists() and data_dir.is_dir():
+        return data_dir / "kelajak_snapshot.json"
+    return Path(settings.BASE_DIR) / "kelajak_snapshot.json"
+
+
+def save_kelajak_snapshot(payload: dict) -> dict:
+    now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+    existing = load_kelajak_snapshot() or {}
+
+    groups = payload.get("groups")
+    if not isinstance(groups, list) or not groups:
+        groups = existing.get("groups", [])
+
+    attendances = payload.get("attendances")
+    if not isinstance(attendances, list):
+        attendances = existing.get("attendances", [])
+
+    students = payload.get("students")
+    if not isinstance(students, list):
+        students = existing.get("students", [])
+
+    snapshot = {
+        "synced_at": now_str,
+        "groups": groups,
+        "attendances": attendances,
+        "students": students,
+    }
+    path = get_snapshot_path()
+    path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    return snapshot
+
+
+def load_kelajak_snapshot() -> dict | None:
+    path = get_snapshot_path()
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _cors(response: JsonResponse) -> JsonResponse:
+    response["Access-Control-Allow-Origin"] = "*"
+    response["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
+
+
+@csrf_exempt
+def extension_sync_view(request):
+    if request.method == "OPTIONS":
+        return _cors(JsonResponse({"ok": True}))
+
+    if request.method == "GET":
+        snap = load_kelajak_snapshot()
+        if not snap:
+            return _cors(JsonResponse({"ok": True, "synced": False, "message": "Hali ma'lumot kelmagan"}))
+        return _cors(
+            JsonResponse(
+                {
+                    "ok": True,
+                    "synced": True,
+                    "synced_at": snap.get("synced_at"),
+                    "groups_count": len(snap.get("groups") or []),
+                    "attendances_count": len(snap.get("attendances") or []),
+                    "students_count": len(snap.get("students") or []),
+                }
+            )
+        )
+
+    if request.method != "POST":
+        return _cors(JsonResponse({"ok": False, "error": "Method not allowed"}, status=405))
+
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return _cors(JsonResponse({"ok": False, "error": "Noto'g'ri JSON"}, status=400))
+
+    token = str(body.get("token") or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+
+    if len(token) > 20:
+        Filial.objects.filter(is_active=True).update(kelajak_token=token)
+
+    snap = save_kelajak_snapshot(body)
+    return _cors(
+        JsonResponse(
+            {
+                "ok": True,
+                "synced_at": snap["synced_at"],
+                "groups_count": len(snap["groups"]),
+                "attendances_count": len(snap["attendances"]),
+                "students_count": len(snap["students"]),
+            }
+        )
+    )
+EOF
+
+python3 - << 'EOF'
+from pathlib import Path
+
+urls_files = sorted(Path(".").glob("*/urls.py"))
+for uf in urls_files:
+    txt = uf.read_text(encoding="utf-8")
+    if "urlpatterns" in txt and "extension_sync_view" not in txt:
+        addition = (
+            "\nfrom django.urls import path\n"
+            "from main.extension_sync import extension_sync_view\n"
+            "urlpatterns += [path('api/extension-sync/', extension_sync_view)]\n"
+        )
+        uf.write_text(txt + addition, encoding="utf-8")
+        print("URL qo'shildi:", uf)
+        break
+EOF
+
+cat << 'EOF' > bot/notifier.py
 import html
+import os
 import re
 import time
 import zlib
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
-from main.models import Filial, NotificationLog, GroupSchedule
+from main.models import Filial, NotificationLog
+from main.extension_sync import load_kelajak_snapshot
 from bot.buttons import all_report_inline_kb, group_alert_inline_kb
 from bot.schedule_data import STATIC_TEACHERS_SCHEDULE
 
 KELAJAK_API = "https://kelajak.uzedu.uz/api"
 TZ = ZoneInfo("Asia/Tashkent")
 
-_GROUP_INDEX_CACHE: dict[str, tuple[float, dict]] = {}
-_ROSTER_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
-_BULK_STUDENTS_CACHE: dict[str, tuple[float, dict[int, list[dict]]]] = {}
-_CACHE_TTL = 900
+
+def get_proxies() -> dict | None:
+    proxy_url = (os.getenv("KELAJAK_PROXY") or os.getenv("HTTPS_PROXY") or "").strip()
+    return {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
 
 def norm_space(val: str) -> str:
@@ -42,21 +176,16 @@ def kelajak_headers(token: str) -> dict:
         "Content-Type": "application/json",
         "Origin": "https://kelajak.uzedu.uz",
         "Referer": "https://kelajak.uzedu.uz/",
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
     }
 
 
-def post_api(url: str, headers: dict, body: dict, timeout: int = 20):
-    res = None
-    for attempt in range(2):
-        res = requests.post(url, headers=headers, json=body, timeout=timeout)
-        if res.status_code == 429 and attempt == 0:
-            time.sleep(2.0)
-            continue
-        return res
+def post_api(url: str, headers: dict, body: dict, timeout: tuple = (6, 15)):
+    proxies = get_proxies()
+    res = requests.post(url, headers=headers, json=body, timeout=timeout, proxies=proxies)
+    if res.status_code == 429:
+        time.sleep(1.5)
+        res = requests.post(url, headers=headers, json=body, timeout=timeout, proxies=proxies)
     return res
 
 
@@ -66,227 +195,94 @@ def get_active_filial_for_chat(chat_id: int):
     return with_token or qs.first()
 
 
-def get_groups_from_api(token: str) -> list:
-    headers = kelajak_headers(token)
-    all_groups = []
-    page_index = 0
-    page_size = 200
+def fetch_kelajak_dataset(token: str, now: datetime) -> tuple[list, list, list, str]:
+    """Avval proxy/to'g'ridan-to'g'ri API orqali urinadi, bo'lmasa Chrome Extension bazasidan oladi"""
+    snap = load_kelajak_snapshot()
 
-    while True:
-        res = post_api(
-            f"{KELAJAK_API}/StudentGroup/GetAllStudentGroups",
-            headers,
-            {"pageIndex": page_index, "pageSize": page_size, "filter": []},
-            timeout=20,
-        )
-        if res.status_code in (401, 403):
-            raise PermissionError("⚠️ Kelajak tokeni muddati tugagan yoki noto‘g‘ri. 🔑 Tokenni ulash orqali yangilang.")
-        if not res.ok:
-            break
-
-        payload = res.json()
-        if isinstance(payload, list):
-            return payload
-
-        batch = payload.get("items") or payload.get("data") or payload.get("result") or []
-        all_groups.extend(batch)
-        total = payload.get("totalItems") or payload.get("total") or len(all_groups)
-        page_index += 1
-        if len(all_groups) >= total or not batch:
-            break
-
-    return all_groups
-
-
-def get_group_lookup_index(token: str) -> dict:
-    clean = extract_jwt_token(token)
-    key = clean[-24:]
-    cached = _GROUP_INDEX_CACHE.get(key)
-    if cached and (time.time() - cached[0]) < _CACHE_TTL:
-        return cached[1]
-
-    by_teacher_and_name: dict[tuple[int, str], dict] = {}
-    by_name: dict[str, dict] = {}
-    try:
-        groups = get_groups_from_api(clean)
-        for g in groups:
-            t_id = int(g.get("teacherId") or 0)
-            g_k = norm_key(g.get("name"))
-            if t_id and g_k:
-                by_teacher_and_name[(t_id, g_k)] = g
-            if g_k and g_k not in by_name:
-                by_name[g_k] = g
-    except Exception as e:
-        print(f"[Kelajak] Guruhlar ro'yxatini olishda xato: {e}")
-
-    pack = {"by_teacher_name": by_teacher_and_name, "by_name": by_name}
-    _GROUP_INDEX_CACHE[key] = (time.time(), pack)
-    return pack
-
-
-def get_today_attendances(token: str, now: datetime, extra_filter: list | None = None) -> list:
-    headers = kelajak_headers(token)
-    page_index = 0
-    page_size = 500
-    all_items = []
-
-    base_filter = [
-        {"key": "month", "value": str(now.month)},
-        {"key": "year", "value": str(now.year)},
-    ]
-    if extra_filter:
-        base_filter.extend(extra_filter)
-
-    while True:
-        res = post_api(
-            f"{KELAJAK_API}/Attendance/GetAllStudentAttendances",
-            headers,
-            {
-                "pageIndex": page_index,
-                "pageSize": page_size,
-                "filter": base_filter,
-            },
-            timeout=25,
-        )
-        if res.status_code in (401, 403):
-            raise PermissionError("⚠️ Kelajak tokeni muddati tugagan yoki noto‘g‘ri. 🔑 Tokenni ulash orqali yangilang.")
-        res.raise_for_status()
-
-        payload = res.json()
-        batch = payload.get("items", [])
-        all_items.extend(batch)
-        total = payload.get("totalItems") or payload.get("total") or len(all_items)
-        page_index += 1
-        if len(all_items) >= total or not batch:
-            break
-    return all_items
-
-
-def get_bulk_students_by_group(token: str) -> dict[int, list[dict]]:
-    clean = extract_jwt_token(token)
-    key = clean[-24:]
-    cached = _BULK_STUDENTS_CACHE.get(key)
-    if cached and (time.time() - cached[0]) < _CACHE_TTL:
-        return cached[1]
-
-    headers = kelajak_headers(clean)
-    grouped: dict[int, list[dict]] = {}
-    try:
-        res = post_api(
-            f"{KELAJAK_API}/Student/GetAllStudents",
-            headers,
-            {"pageIndex": 0, "pageSize": 1000, "filter": []},
-            timeout=15,
-        )
-        if res.ok:
-            data = res.json()
-            items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
-            for st in items:
-                gid = st.get("studentGroupId") or st.get("groupId")
-                if gid:
-                    grouped.setdefault(int(gid), []).append(st)
-                for sg in st.get("studentGroups") or st.get("groups") or []:
-                    sg_id = sg.get("studentGroupId") or sg.get("groupId") or sg.get("id")
-                    if sg_id:
-                        grouped.setdefault(int(sg_id), []).append(st)
-    except Exception:
-        pass
-
-    _BULK_STUDENTS_CACHE[key] = (time.time(), grouped)
-    return grouped
-
-
-def fetch_roster_for_group_id(
-    token: str,
-    group_id: int,
-    now: datetime,
-    total_all_count: int,
-    expected_count: int = 0,
-) -> list[dict]:
-    clean = extract_jwt_token(token)
-    cache_key = (clean[-24:], int(group_id))
-    cached = _ROSTER_CACHE.get(cache_key)
-    if cached and (time.time() - cached[0]) < _CACHE_TTL:
-        return cached[1]
-
-    bulk_map = get_bulk_students_by_group(clean)
-    if int(group_id) in bulk_map and bulk_map[int(group_id)]:
-        roster = bulk_map[int(group_id)]
-        _ROSTER_CACHE[cache_key] = (time.time(), roster)
-        return roster
-
-    headers = kelajak_headers(clean)
-    roster: list[dict] = []
-
-    for f_key in ("studentGroupId", "groupId"):
+    if get_proxies() or not snap:
         try:
-            items = get_today_attendances(clean, now, extra_filter=[{"key": f_key, "value": str(group_id)}])
-            if items and len(items) < total_all_count:
-                roster = items
-                break
+            headers = kelajak_headers(token)
+            groups = []
+            page = 0
+            while True:
+                res = post_api(
+                    f"{KELAJAK_API}/StudentGroup/GetAllStudentGroups",
+                    headers,
+                    {"pageIndex": page, "pageSize": 200, "filter": []},
+                )
+                if res.status_code in (401, 403):
+                    raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
+                if not res.ok:
+                    break
+                data = res.json()
+                batch = data if isinstance(data, list) else (data.get("items") or [])
+                groups.extend(batch)
+                total = 0 if isinstance(data, list) else (data.get("totalItems") or data.get("total") or 0)
+                page += 1
+                if len(groups) >= total or not batch:
+                    break
+
+            attendances = []
+            page = 0
+            while True:
+                res = post_api(
+                    f"{KELAJAK_API}/Attendance/GetAllStudentAttendances",
+                    headers,
+                    {
+                        "pageIndex": page,
+                        "pageSize": 500,
+                        "filter": [
+                            {"key": "month", "value": str(now.month)},
+                            {"key": "year", "value": str(now.year)},
+                        ],
+                    },
+                )
+                if res.status_code in (401, 403):
+                    raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
+                res.raise_for_status()
+                data = res.json()
+                batch = data.get("items") or []
+                attendances.extend(batch)
+                total = data.get("totalItems") or data.get("total") or 0
+                page += 1
+                if len(attendances) >= total or not batch:
+                    break
+
+            students = []
+            try:
+                res = post_api(
+                    f"{KELAJAK_API}/Student/GetAllStudents",
+                    headers,
+                    {"pageIndex": 0, "pageSize": 1000, "filter": []},
+                )
+                if res.ok:
+                    data = res.json()
+                    students = data if isinstance(data, list) else (data.get("items") or [])
+            except Exception:
+                pass
+
+            return groups, attendances, students, ""
+        except PermissionError:
+            raise
         except Exception:
-            continue
+            if not snap:
+                raise ConnectionError(
+                    "🌐 Server kelajak.uzedu.uz saytiga to‘g‘ridan-to‘g‘ri ulana olmadi.\n"
+                    "Kompyuterdagi Chrome brauzerda kelajak.uzedu.uz sahifasini ochib extension orqali sinxronlang."
+                )
 
-    if not roster:
-        post_candidates = [
-            (
-                f"{KELAJAK_API}/Student/GetAllStudents",
-                {"pageIndex": 0, "pageSize": 200, "filter": [{"key": "studentGroupId", "value": str(group_id)}]},
-            ),
-            (
-                f"{KELAJAK_API}/Student/GetAllStudents",
-                {"pageIndex": 0, "pageSize": 200, "filter": [{"key": "groupId", "value": str(group_id)}]},
-            ),
-            (
-                f"{KELAJAK_API}/StudentGroup/GetAllStudentGroupStudents",
-                {"pageIndex": 0, "pageSize": 200, "filter": [{"key": "studentGroupId", "value": str(group_id)}]},
-            ),
-        ]
-        for url, body in post_candidates:
-            try:
-                res = post_api(url, headers, body, timeout=12)
-                if res.ok:
-                    data = res.json()
-                    items = data if isinstance(data, list) else (data.get("items") or data.get("data") or [])
-                    if items and (expected_count == 0 or len(items) <= expected_count + 10):
-                        roster = items
-                        break
-            except Exception:
-                continue
-
-    if not roster:
-        for get_url in (
-            f"{KELAJAK_API}/StudentGroup/Get?id={group_id}",
-            f"{KELAJAK_API}/StudentGroup/GetById?id={group_id}",
-            f"{KELAJAK_API}/StudentGroup/GetStudentGroupById?id={group_id}",
-        ):
-            try:
-                res = requests.get(get_url, headers=headers, timeout=12)
-                if res.ok:
-                    data = res.json()
-                    if isinstance(data, dict):
-                        items = (
-                            data.get("students")
-                            or data.get("studentGroupStudents")
-                            or data.get("studentList")
-                            or data.get("items")
-                            or []
-                        )
-                        if items:
-                            roster = items
-                            break
-            except Exception:
-                continue
-
-    _ROSTER_CACHE[cache_key] = (time.time(), roster)
-    return roster
+    return (
+        snap.get("groups") or [],
+        snap.get("attendances") or [],
+        snap.get("students") or [],
+        snap.get("synced_at") or "",
+    )
 
 
 def verify_and_fetch_groups(token: str) -> list:
     clean = extract_jwt_token(token)
     if not clean or len(clean) < 20:
         raise ValueError("Token juda qisqa yoki noto‘g‘ri nusxalangan.")
-    get_today_attendances(clean, datetime.now(TZ))
     return STATIC_TEACHERS_SCHEDULE
 
 
@@ -302,35 +298,6 @@ def stable_lesson_log_id(teacher_id: int, group_name: str, start_hhmm: str) -> i
     return 10_000_000 + (zlib.crc32(raw) % 89_000_000)
 
 
-def build_attendance_index(attendances: list, today_str: str):
-    by_pinfl = {}
-    by_sid = {}
-    by_name_act = {}
-    by_name = {}
-    by_activity_rows: dict[str, list[dict]] = {}
-
-    for st in attendances:
-        status = get_student_today_status(st, today_str)
-        pinfl = norm_space(st.get("pinfl"))
-        sid = st.get("studentId") or st.get("id")
-        full_name = norm_space(st.get("fullName") or "Noma'lum o‘quvchi")
-        fname_k = norm_key(full_name)
-        aname_k = norm_key(st.get("extraActivityName"))
-
-        if pinfl:
-            by_pinfl[pinfl] = status
-        if sid:
-            by_sid[int(sid)] = status
-        if fname_k and aname_k:
-            by_name_act[(fname_k, aname_k)] = status
-        if fname_k:
-            by_name[fname_k] = status
-        if aname_k:
-            by_activity_rows.setdefault(aname_k, []).append(st)
-
-    return by_pinfl, by_sid, by_name_act, by_name, by_activity_rows
-
-
 def extract_person_name(item: dict) -> str:
     st_obj = item.get("student") if isinstance(item.get("student"), dict) else item
     full = norm_space(st_obj.get("fullName"))
@@ -344,22 +311,74 @@ def extract_person_name(item: dict) -> str:
     return norm_space(" ".join(p for p in parts if p))
 
 
-def match_students_for_lesson(
-    token: str,
-    attendances: list,
-    att_index: tuple,
-    group_index: dict,
-    teacher_id: int,
-    lesson: dict,
-    now: datetime,
-) -> dict:
-    today_str = now.strftime("%Y-%m-%d")
-    by_pinfl, by_sid, by_name_act, by_name, by_activity_rows = att_index
+def build_indexes(groups: list, attendances: list, students: list, today_str: str):
+    by_teacher_name: dict[tuple[int, str], dict] = {}
+    by_group_name: dict[str, dict] = {}
+    for g in groups:
+        t_id = int(g.get("teacherId") or 0)
+        g_k = norm_key(g.get("name"))
+        if t_id and g_k:
+            by_teacher_name[(t_id, g_k)] = g
+        if g_k and g_k not in by_group_name:
+            by_group_name[g_k] = g
 
+    by_pinfl = {}
+    by_sid = {}
+    by_name_act = {}
+    by_name = {}
+    by_activity_rows: dict[str, list[dict]] = {}
+    by_group_id_att: dict[int, list[dict]] = {}
+
+    for st in attendances:
+        status = get_student_today_status(st, today_str)
+        pinfl = norm_space(st.get("pinfl"))
+        sid = st.get("studentId") or st.get("id")
+        gid = st.get("studentGroupId") or st.get("groupId")
+        full_name = extract_person_name(st)
+        fname_k = norm_key(full_name)
+        aname_k = norm_key(st.get("extraActivityName"))
+
+        if pinfl:
+            by_pinfl[pinfl] = status
+        if sid:
+            by_sid[int(sid)] = status
+        if fname_k and aname_k:
+            by_name_act[(fname_k, aname_k)] = status
+        if fname_k:
+            by_name[fname_k] = status
+        if aname_k:
+            by_activity_rows.setdefault(aname_k, []).append(st)
+        if gid:
+            by_group_id_att.setdefault(int(gid), []).append(st)
+
+    students_by_gid: dict[int, list[dict]] = {}
+    for st in students:
+        gid = st.get("studentGroupId") or st.get("groupId")
+        if gid:
+            students_by_gid.setdefault(int(gid), []).append(st)
+        for sg in st.get("studentGroups") or st.get("groups") or []:
+            sg_id = sg.get("studentGroupId") or sg.get("groupId") or sg.get("id")
+            if sg_id:
+                students_by_gid.setdefault(int(sg_id), []).append(st)
+
+    return {
+        "by_teacher_name": by_teacher_name,
+        "by_group_name": by_group_name,
+        "by_pinfl": by_pinfl,
+        "by_sid": by_sid,
+        "by_name_act": by_name_act,
+        "by_name": by_name,
+        "by_activity_rows": by_activity_rows,
+        "by_group_id_att": by_group_id_att,
+        "students_by_gid": students_by_gid,
+    }
+
+
+def match_students_for_lesson(idx: dict, teacher_id: int, lesson: dict, today_str: str) -> dict:
     target_g = norm_key(lesson.get("studentGroupName"))
     target_a = norm_key(lesson.get("extraActivityName"))
 
-    grp_meta = group_index["by_teacher_name"].get((int(teacher_id), target_g)) or group_index["by_name"].get(target_g)
+    grp_meta = idx["by_teacher_name"].get((int(teacher_id), target_g)) or idx["by_group_name"].get(target_g)
     passed = []
     missing = []
 
@@ -369,7 +388,7 @@ def match_students_for_lesson(
         if exp_count == 0:
             return {"passed": [], "missing": []}
 
-        roster = fetch_roster_for_group_id(token, gid, now, len(attendances), expected_count=exp_count)
+        roster = idx["by_group_id_att"].get(gid) or idx["students_by_gid"].get(gid) or []
         if roster:
             for item in roster:
                 st_obj = item.get("student") if isinstance(item.get("student"), dict) else item
@@ -382,14 +401,14 @@ def match_students_for_lesson(
                     pinfl = norm_space(st_obj.get("pinfl"))
                     sid = st_obj.get("studentId") or st_obj.get("id")
                     fname_k = norm_key(full_name)
-                    if pinfl and pinfl in by_pinfl:
-                        status = by_pinfl[pinfl]
-                    elif sid and int(sid) in by_sid:
-                        status = by_sid[int(sid)]
-                    elif (fname_k, target_a) in by_name_act:
-                        status = by_name_act[(fname_k, target_a)]
-                    elif fname_k in by_name:
-                        status = by_name[fname_k]
+                    if pinfl and pinfl in idx["by_pinfl"]:
+                        status = idx["by_pinfl"][pinfl]
+                    elif sid and int(sid) in idx["by_sid"]:
+                        status = idx["by_sid"][int(sid)]
+                    elif (fname_k, target_a) in idx["by_name_act"]:
+                        status = idx["by_name_act"][(fname_k, target_a)]
+                    elif fname_k in idx["by_name"]:
+                        status = idx["by_name"][fname_k]
 
                 if status == 2:
                     if full_name not in passed:
@@ -399,8 +418,7 @@ def match_students_for_lesson(
                         missing.append(full_name)
             return {"passed": passed, "missing": missing}
 
-    fallback_rows = by_activity_rows.get(target_a, [])
-    for st in fallback_rows:
+    for st in idx["by_activity_rows"].get(target_a, []):
         full_name = extract_person_name(st)
         if not full_name:
             continue
@@ -495,16 +513,13 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
     filial = get_active_filial_for_chat(chat_id)
     if not filial:
         return None, None, "❌ Avval /start buyrug‘ini bosing."
-    if not filial.kelajak_token:
-        return None, None, "⚠️ Kelajak tokeni ulanmagan. 🔑 Tokenni ulash tugmasini bosing."
 
     now = datetime.now(TZ)
     today_weekday = now.isoweekday()
     today_str = now.strftime("%Y-%m-%d")
 
-    attendances = get_today_attendances(filial.kelajak_token, now)
-    att_index = build_attendance_index(attendances, today_str)
-    group_index = get_group_lookup_index(filial.kelajak_token)
+    groups, attendances, students, synced_at = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+    idx = build_indexes(groups, attendances, students, today_str)
 
     todays_lessons = []
     for teacher in STATIC_TEACHERS_SCHEDULE:
@@ -522,9 +537,7 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
     total_missing = 0
 
     for _, t_id, t_name, lesson in todays_lessons:
-        stats = match_students_for_lesson(
-            filial.kelajak_token, attendances, att_index, group_index, t_id, lesson, now
-        )
+        stats = match_students_for_lesson(idx, t_id, lesson, today_str)
         passed = stats["passed"]
         missing = stats["missing"]
         if not passed and not missing:
@@ -541,14 +554,17 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
             None,
         )
 
+    if synced_at:
+        blocks[-1] += f"\n\n🔄 <i>Extension sinxron: {html.escape(synced_at)}</i>"
+
     chunks = pack_blocks_into_messages(blocks)
     return chunks, all_report_inline_kb(mode, total_missing, total_passed), None
 
 
 def refresh_single_lesson_sync(filial_id: int, teacher_id: int, lesson_idx: int, mode: str = "missing"):
     filial = Filial.objects.filter(id=filial_id, is_active=True).first()
-    if not filial or not filial.kelajak_token:
-        return None, None, "⚠️ Markaz yoki token topilmadi."
+    if not filial:
+        return None, None, "⚠️ Markaz topilmadi."
 
     teacher = next((t for t in STATIC_TEACHERS_SCHEDULE if int(t["id"]) == int(teacher_id)), None)
     if not teacher or lesson_idx < 0 or lesson_idx >= len(teacher.get("lessons") or []):
@@ -558,14 +574,13 @@ def refresh_single_lesson_sync(filial_id: int, teacher_id: int, lesson_idx: int,
     now = datetime.now(TZ)
     today_str = now.strftime("%Y-%m-%d")
 
-    attendances = get_today_attendances(filial.kelajak_token, now)
-    att_index = build_attendance_index(attendances, today_str)
-    group_index = get_group_lookup_index(filial.kelajak_token)
-    stats = match_students_for_lesson(
-        filial.kelajak_token, attendances, att_index, group_index, teacher["id"], lesson, now
-    )
+    groups, attendances, students, synced_at = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+    idx = build_indexes(groups, attendances, students, today_str)
+    stats = match_students_for_lesson(idx, teacher["id"], lesson, today_str)
 
     text = render_static_lesson_text(teacher["name"], lesson, stats, mode=mode)
+    if synced_at:
+        text += f"\n\n🔄 <i>Extension sinxron: {html.escape(synced_at)}</i>"
     kb = group_alert_inline_kb(
         mode,
         filial.id,
@@ -593,20 +608,14 @@ def check_due_lessons_sync():
     today_str = now.strftime("%Y-%m-%d")
     messages_to_send = []
 
-    filials = (
-        Filial.objects.filter(is_active=True, telegram_chat_id__isnull=False)
-        .exclude(kelajak_token__isnull=True)
-        .exclude(kelajak_token="")
-    )
+    filials = Filial.objects.filter(is_active=True, telegram_chat_id__isnull=False)
 
     for filial in filials:
         try:
-            attendances = get_today_attendances(filial.kelajak_token, now)
+            groups, attendances, students, _ = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+            idx = build_indexes(groups, attendances, students, today_str)
         except Exception:
             continue
-
-        att_index = build_attendance_index(attendances, today_str)
-        group_index = get_group_lookup_index(filial.kelajak_token)
 
         for teacher in STATIC_TEACHERS_SCHEDULE:
             t_id = int(teacher["id"])
@@ -645,9 +654,7 @@ def check_due_lessons_sync():
                     ).exists():
                         continue
 
-                    stats = match_students_for_lesson(
-                        filial.kelajak_token, attendances, att_index, group_index, t_id, lesson, now
-                    )
+                    stats = match_students_for_lesson(idx, t_id, lesson, today_str)
                     if not stats["passed"] and not stats["missing"]:
                         continue
 
