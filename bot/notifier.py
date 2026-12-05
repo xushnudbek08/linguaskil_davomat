@@ -63,63 +63,100 @@ def get_active_filial_for_chat(chat_id: int):
     return with_token or qs.first()
 
 
+def get_groups_from_api(token: str) -> list:
+    snap = load_kelajak_snapshot()
+    if snap and snap.get("groups") and not get_proxies():
+        return snap["groups"]
+
+    headers = kelajak_headers(token)
+    groups = []
+    page = 0
+    try:
+        while True:
+            res = post_api(
+                f"{KELAJAK_API}/StudentGroup/GetAllStudentGroups",
+                headers,
+                {"pageIndex": page, "pageSize": 200, "filter": []},
+            )
+            if res.status_code in (401, 403):
+                raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
+            if not res.ok:
+                break
+            data = res.json()
+            batch = data if isinstance(data, list) else (data.get("items") or [])
+            groups.extend(batch)
+            total = 0 if isinstance(data, list) else (data.get("totalItems") or data.get("total") or 0)
+            page += 1
+            if len(groups) >= total or not batch:
+                break
+        return groups
+    except PermissionError:
+        raise
+    except Exception:
+        if snap and snap.get("groups"):
+            return snap["groups"]
+        raise ConnectionError(
+            "🌐 Server kelajak.uzedu.uz saytiga ulana olmadi. "
+            "Chrome extension orqali sinxronlang."
+        )
+
+
+def get_today_attendances(token: str, now: datetime, extra_filter: list | None = None) -> list:
+    snap = load_kelajak_snapshot()
+    if snap and snap.get("attendances") and not get_proxies() and not extra_filter:
+        return snap["attendances"]
+
+    headers = kelajak_headers(token)
+    attendances = []
+    page = 0
+    base_filter = [
+        {"key": "month", "value": str(now.month)},
+        {"key": "year", "value": str(now.year)},
+    ]
+    if extra_filter:
+        base_filter.extend(extra_filter)
+
+    try:
+        while True:
+            res = post_api(
+                f"{KELAJAK_API}/Attendance/GetAllStudentAttendances",
+                headers,
+                {"pageIndex": page, "pageSize": 500, "filter": base_filter},
+            )
+            if res.status_code in (401, 403):
+                raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
+            res.raise_for_status()
+            data = res.json()
+            batch = data.get("items") or []
+            attendances.extend(batch)
+            total = data.get("totalItems") or data.get("total") or 0
+            page += 1
+            if len(attendances) >= total or not batch:
+                break
+        return attendances
+    except PermissionError:
+        raise
+    except Exception:
+        if snap and snap.get("attendances"):
+            return snap["attendances"]
+        raise ConnectionError(
+            "🌐 Server kelajak.uzedu.uz saytiga ulana olmadi. "
+            "Chrome extension orqali sinxronlang."
+        )
+
+
 def fetch_kelajak_dataset(token: str, now: datetime) -> tuple[list, list, list, str]:
     snap = load_kelajak_snapshot()
 
     if get_proxies() or not snap:
         try:
-            headers = kelajak_headers(token)
-            groups = []
-            page = 0
-            while True:
-                res = post_api(
-                    f"{KELAJAK_API}/StudentGroup/GetAllStudentGroups",
-                    headers,
-                    {"pageIndex": page, "pageSize": 200, "filter": []},
-                )
-                if res.status_code in (401, 403):
-                    raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
-                if not res.ok:
-                    break
-                data = res.json()
-                batch = data if isinstance(data, list) else (data.get("items") or [])
-                groups.extend(batch)
-                total = 0 if isinstance(data, list) else (data.get("totalItems") or data.get("total") or 0)
-                page += 1
-                if len(groups) >= total or not batch:
-                    break
-
-            attendances = []
-            page = 0
-            while True:
-                res = post_api(
-                    f"{KELAJAK_API}/Attendance/GetAllStudentAttendances",
-                    headers,
-                    {
-                        "pageIndex": page,
-                        "pageSize": 500,
-                        "filter": [
-                            {"key": "month", "value": str(now.month)},
-                            {"key": "year", "value": str(now.year)},
-                        ],
-                    },
-                )
-                if res.status_code in (401, 403):
-                    raise PermissionError("⚠️ Kelajak tokeni muddati tugagan.")
-                res.raise_for_status()
-                data = res.json()
-                batch = data.get("items") or []
-                attendances.extend(batch)
-                total = data.get("totalItems") or data.get("total") or 0
-                page += 1
-                if len(attendances) >= total or not batch:
-                    break
-
+            groups = get_groups_from_api(token)
+            attendances = get_today_attendances(token, now)
             students = []
             try:
                 res = post_api(
                     f"{KELAJAK_API}/Student/GetAllStudents",
-                    headers,
+                    kelajak_headers(token),
                     {"pageIndex": 0, "pageSize": 1000, "filter": []},
                 )
                 if res.ok:
@@ -127,7 +164,6 @@ def fetch_kelajak_dataset(token: str, now: datetime) -> tuple[list, list, list, 
                     students = data if isinstance(data, list) else (data.get("items") or [])
             except Exception:
                 pass
-
             return groups, attendances, students, ""
         except PermissionError:
             raise
