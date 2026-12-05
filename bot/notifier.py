@@ -1,135 +1,3 @@
-import json
-from datetime import datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
-from django.conf import settings
-from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
-from main.models import Filial
-
-TZ = ZoneInfo("Asia/Tashkent")
-
-
-def get_snapshot_path() -> Path:
-    data_dir = Path("/app/data")
-    if data_dir.exists() and data_dir.is_dir():
-        return data_dir / "kelajak_snapshot.json"
-    return Path(settings.BASE_DIR) / "kelajak_snapshot.json"
-
-
-def save_kelajak_snapshot(payload: dict) -> dict:
-    now_str = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
-    existing = load_kelajak_snapshot() or {}
-
-    groups = payload.get("groups")
-    if not isinstance(groups, list) or not groups:
-        groups = existing.get("groups", [])
-
-    attendances = payload.get("attendances")
-    if not isinstance(attendances, list):
-        attendances = existing.get("attendances", [])
-
-    students = payload.get("students")
-    if not isinstance(students, list):
-        students = existing.get("students", [])
-
-    snapshot = {
-        "synced_at": now_str,
-        "groups": groups,
-        "attendances": attendances,
-        "students": students,
-    }
-    path = get_snapshot_path()
-    path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
-    return snapshot
-
-
-def load_kelajak_snapshot() -> dict | None:
-    path = get_snapshot_path()
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-
-
-def _cors(response: JsonResponse) -> JsonResponse:
-    response["Access-Control-Allow-Origin"] = "*"
-    response["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    return response
-
-
-@csrf_exempt
-def extension_sync_view(request):
-    if request.method == "OPTIONS":
-        return _cors(JsonResponse({"ok": True}))
-
-    if request.method == "GET":
-        snap = load_kelajak_snapshot()
-        if not snap:
-            return _cors(JsonResponse({"ok": True, "synced": False, "message": "Hali ma'lumot kelmagan"}))
-        return _cors(
-            JsonResponse(
-                {
-                    "ok": True,
-                    "synced": True,
-                    "synced_at": snap.get("synced_at"),
-                    "groups_count": len(snap.get("groups") or []),
-                    "attendances_count": len(snap.get("attendances") or []),
-                    "students_count": len(snap.get("students") or []),
-                }
-            )
-        )
-
-    if request.method != "POST":
-        return _cors(JsonResponse({"ok": False, "error": "Method not allowed"}, status=405))
-
-    try:
-        body = json.loads(request.body.decode("utf-8") or "{}")
-    except Exception:
-        return _cors(JsonResponse({"ok": False, "error": "Noto'g'ri JSON"}, status=400))
-
-    token = str(body.get("token") or "").strip()
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-
-    if len(token) > 20:
-        Filial.objects.filter(is_active=True).update(kelajak_token=token)
-
-    snap = save_kelajak_snapshot(body)
-    return _cors(
-        JsonResponse(
-            {
-                "ok": True,
-                "synced_at": snap["synced_at"],
-                "groups_count": len(snap["groups"]),
-                "attendances_count": len(snap["attendances"]),
-                "students_count": len(snap["students"]),
-            }
-        )
-    )
-EOF
-
-python3 - << 'EOF'
-from pathlib import Path
-
-urls_files = sorted(Path(".").glob("*/urls.py"))
-for uf in urls_files:
-    txt = uf.read_text(encoding="utf-8")
-    if "urlpatterns" in txt and "extension_sync_view" not in txt:
-        addition = (
-            "\nfrom django.urls import path\n"
-            "from main.extension_sync import extension_sync_view\n"
-            "urlpatterns += [path('api/extension-sync/', extension_sync_view)]\n"
-        )
-        uf.write_text(txt + addition, encoding="utf-8")
-        print("URL qo'shildi:", uf)
-        break
-EOF
-
-cat << 'EOF' > bot/notifier.py
 import html
 import os
 import re
@@ -196,7 +64,6 @@ def get_active_filial_for_chat(chat_id: int):
 
 
 def fetch_kelajak_dataset(token: str, now: datetime) -> tuple[list, list, list, str]:
-    """Avval proxy/to'g'ridan-to'g'ri API orqali urinadi, bo'lmasa Chrome Extension bazasidan oladi"""
     snap = load_kelajak_snapshot()
 
     if get_proxies() or not snap:
@@ -311,6 +178,25 @@ def extract_person_name(item: dict) -> str:
     return norm_space(" ".join(p for p in parts if p))
 
 
+def extract_group_ids(item: dict) -> list[int]:
+    ids = []
+    for key in ("studentGroupId", "groupId"):
+        val = item.get(key)
+        if val:
+            ids.append(int(val))
+    for nested_key in ("studentGroup", "group"):
+        nested = item.get(nested_key)
+        if isinstance(nested, dict) and nested.get("id"):
+            ids.append(int(nested["id"]))
+    for list_key in ("studentGroups", "groups"):
+        for sg in item.get(list_key) or []:
+            if isinstance(sg, dict):
+                sg_id = sg.get("studentGroupId") or sg.get("groupId") or sg.get("id")
+                if sg_id:
+                    ids.append(int(sg_id))
+    return ids
+
+
 def build_indexes(groups: list, attendances: list, students: list, today_str: str):
     by_teacher_name: dict[tuple[int, str], dict] = {}
     by_group_name: dict[str, dict] = {}
@@ -333,7 +219,6 @@ def build_indexes(groups: list, attendances: list, students: list, today_str: st
         status = get_student_today_status(st, today_str)
         pinfl = norm_space(st.get("pinfl"))
         sid = st.get("studentId") or st.get("id")
-        gid = st.get("studentGroupId") or st.get("groupId")
         full_name = extract_person_name(st)
         fname_k = norm_key(full_name)
         aname_k = norm_key(st.get("extraActivityName"))
@@ -348,18 +233,13 @@ def build_indexes(groups: list, attendances: list, students: list, today_str: st
             by_name[fname_k] = status
         if aname_k:
             by_activity_rows.setdefault(aname_k, []).append(st)
-        if gid:
-            by_group_id_att.setdefault(int(gid), []).append(st)
+        for gid in extract_group_ids(st):
+            by_group_id_att.setdefault(gid, []).append(st)
 
     students_by_gid: dict[int, list[dict]] = {}
     for st in students:
-        gid = st.get("studentGroupId") or st.get("groupId")
-        if gid:
-            students_by_gid.setdefault(int(gid), []).append(st)
-        for sg in st.get("studentGroups") or st.get("groups") or []:
-            sg_id = sg.get("studentGroupId") or sg.get("groupId") or sg.get("id")
-            if sg_id:
-                students_by_gid.setdefault(int(sg_id), []).append(st)
+        for gid in extract_group_ids(st):
+            students_by_gid.setdefault(gid, []).append(st)
 
     return {
         "by_teacher_name": by_teacher_name,

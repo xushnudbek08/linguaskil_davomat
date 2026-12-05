@@ -1,4 +1,6 @@
 from django.urls import path
+
+from main.extension_sync import extension_sync_view
 from . import views
 
 urlpatterns = [
@@ -17,4 +19,5 @@ urlpatterns = [
     # Sinxronizatsiya va Chrome Extension API
     path("sync/", views.sync_action, name="sync"),
     path("api/pair/connect/", views.pair_connect, name="pair_connect"),
+    path("api/extension-sync/", extension_sync_view),
 ]
