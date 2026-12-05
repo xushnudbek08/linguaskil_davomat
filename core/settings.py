@@ -72,6 +72,10 @@ WSGI_APPLICATION = 'core.wsgi.application'
 
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
+import os
+from pathlib import Path
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path("/app/data") if Path("/app/data").exists() else BASE_DIR
 
 DATABASES = {
     'default': {
