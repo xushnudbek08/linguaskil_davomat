@@ -233,6 +233,27 @@ def extract_group_ids(item: dict) -> list[int]:
     return ids
 
 
+def extract_group_names(item: dict) -> list[str]:
+    names = []
+    for key in ("studentGroupName", "groupName"):
+        val = norm_key(item.get(key))
+        if val and val not in names:
+            names.append(val)
+    for nested_key in ("studentGroup", "group"):
+        nested = item.get(nested_key)
+        if isinstance(nested, dict):
+            val = norm_key(nested.get("name"))
+            if val and val not in names:
+                names.append(val)
+    for list_key in ("studentGroups", "groups"):
+        for sg in item.get(list_key) or []:
+            if isinstance(sg, dict):
+                val = norm_key(sg.get("studentGroupName") or sg.get("groupName") or sg.get("name"))
+                if val and val not in names:
+                    names.append(val)
+    return names
+
+
 def build_indexes(groups: list, attendances: list, students: list, today_str: str):
     by_teacher_name: dict[tuple[int, str], dict] = {}
     by_group_name: dict[str, dict] = {}
@@ -248,34 +269,62 @@ def build_indexes(groups: list, attendances: list, students: list, today_str: st
     by_sid = {}
     by_name_act = {}
     by_name = {}
+    passed_today_pinfl: set[str] = set()
+    passed_today_sid: set[int] = set()
+    passed_today_name: set[str] = set()
+
     by_activity_rows: dict[str, list[dict]] = {}
     by_group_id_att: dict[int, list[dict]] = {}
+    by_group_name_att: dict[str, list[dict]] = {}
+    by_teacher_group_att: dict[tuple[int, str], list[dict]] = {}
+
+    def _merge_status(mapping: dict, key, new_status):
+        if new_status == 2 or key not in mapping or mapping[key] is None:
+            mapping[key] = new_status
 
     for st in attendances:
+        st_obj = st.get("student") if isinstance(st.get("student"), dict) else st
         status = get_student_today_status(st, today_str)
-        pinfl = norm_space(st.get("pinfl"))
-        sid = st.get("studentId") or st.get("id")
+        pinfl = norm_space(st_obj.get("pinfl") or st.get("pinfl"))
+        sid = st_obj.get("studentId") or st.get("studentId") or st_obj.get("id") or st.get("id")
         full_name = extract_person_name(st)
         fname_k = norm_key(full_name)
         aname_k = norm_key(st.get("extraActivityName"))
+        t_id = int(st.get("teacherId") or 0)
+
+        if status == 2:
+            if pinfl:
+                passed_today_pinfl.add(pinfl)
+            if sid:
+                passed_today_sid.add(int(sid))
+            if fname_k:
+                passed_today_name.add(fname_k)
 
         if pinfl:
-            by_pinfl[pinfl] = status
+            _merge_status(by_pinfl, pinfl, status)
         if sid:
-            by_sid[int(sid)] = status
+            _merge_status(by_sid, int(sid), status)
         if fname_k and aname_k:
-            by_name_act[(fname_k, aname_k)] = status
+            _merge_status(by_name_act, (fname_k, aname_k), status)
         if fname_k:
-            by_name[fname_k] = status
+            _merge_status(by_name, fname_k, status)
+
         if aname_k:
             by_activity_rows.setdefault(aname_k, []).append(st)
         for gid in extract_group_ids(st):
             by_group_id_att.setdefault(gid, []).append(st)
+        for gname_k in extract_group_names(st):
+            by_group_name_att.setdefault(gname_k, []).append(st)
+            if t_id:
+                by_teacher_group_att.setdefault((t_id, gname_k), []).append(st)
 
     students_by_gid: dict[int, list[dict]] = {}
+    students_by_gname: dict[str, list[dict]] = {}
     for st in students:
         for gid in extract_group_ids(st):
             students_by_gid.setdefault(gid, []).append(st)
+        for gname_k in extract_group_names(st):
+            students_by_gname.setdefault(gname_k, []).append(st)
 
     return {
         "by_teacher_name": by_teacher_name,
@@ -284,67 +333,79 @@ def build_indexes(groups: list, attendances: list, students: list, today_str: st
         "by_sid": by_sid,
         "by_name_act": by_name_act,
         "by_name": by_name,
+        "passed_today_pinfl": passed_today_pinfl,
+        "passed_today_sid": passed_today_sid,
+        "passed_today_name": passed_today_name,
         "by_activity_rows": by_activity_rows,
         "by_group_id_att": by_group_id_att,
+        "by_group_name_att": by_group_name_att,
+        "by_teacher_group_att": by_teacher_group_att,
         "students_by_gid": students_by_gid,
+        "students_by_gname": students_by_gname,
     }
 
 
 def match_students_for_lesson(idx: dict, teacher_id: int, lesson: dict, today_str: str) -> dict:
     target_g = norm_key(lesson.get("studentGroupName"))
     target_a = norm_key(lesson.get("extraActivityName"))
+    t_id = int(teacher_id)
 
-    grp_meta = idx["by_teacher_name"].get((int(teacher_id), target_g)) or idx["by_group_name"].get(target_g)
+    grp_meta = idx["by_teacher_name"].get((t_id, target_g)) or idx["by_group_name"].get(target_g)
+    if grp_meta and int(grp_meta.get("studentCount") or 0) == 0:
+        return {"passed": [], "missing": []}
+
+    roster = []
+    if target_g:
+        roster = idx["by_teacher_group_att"].get((t_id, target_g)) or []
+    if not roster and grp_meta:
+        gid = int(grp_meta["id"])
+        roster = idx["by_group_id_att"].get(gid) or idx["students_by_gid"].get(gid) or []
+    if not roster and target_g:
+        roster = idx["by_group_name_att"].get(target_g) or idx["students_by_gname"].get(target_g) or []
+    if not roster and not target_g:
+        roster = idx["by_activity_rows"].get(target_a, [])
+
     passed = []
     missing = []
+    seen_keys = set()
 
-    if grp_meta:
-        gid = int(grp_meta["id"])
-        exp_count = int(grp_meta.get("studentCount") or 0)
-        if exp_count == 0:
-            return {"passed": [], "missing": []}
-
-        roster = idx["by_group_id_att"].get(gid) or idx["students_by_gid"].get(gid) or []
-        if roster:
-            for item in roster:
-                st_obj = item.get("student") if isinstance(item.get("student"), dict) else item
-                full_name = extract_person_name(item)
-                if not full_name:
-                    continue
-
-                status = get_student_today_status(item, today_str)
-                if status is None:
-                    pinfl = norm_space(st_obj.get("pinfl"))
-                    sid = st_obj.get("studentId") or st_obj.get("id")
-                    fname_k = norm_key(full_name)
-                    if pinfl and pinfl in idx["by_pinfl"]:
-                        status = idx["by_pinfl"][pinfl]
-                    elif sid and int(sid) in idx["by_sid"]:
-                        status = idx["by_sid"][int(sid)]
-                    elif (fname_k, target_a) in idx["by_name_act"]:
-                        status = idx["by_name_act"][(fname_k, target_a)]
-                    elif fname_k in idx["by_name"]:
-                        status = idx["by_name"][fname_k]
-
-                if status == 2:
-                    if full_name not in passed:
-                        passed.append(full_name)
-                else:
-                    if full_name not in missing:
-                        missing.append(full_name)
-            return {"passed": passed, "missing": missing}
-
-    for st in idx["by_activity_rows"].get(target_a, []):
-        full_name = extract_person_name(st)
+    for item in roster:
+        st_obj = item.get("student") if isinstance(item.get("student"), dict) else item
+        full_name = extract_person_name(item)
         if not full_name:
             continue
-        status = get_student_today_status(st, today_str)
-        if status == 2:
-            if full_name not in passed:
-                passed.append(full_name)
+
+        pinfl = norm_space(st_obj.get("pinfl") or item.get("pinfl"))
+        sid = st_obj.get("studentId") or item.get("studentId") or st_obj.get("id") or item.get("id")
+        fname_k = norm_key(full_name)
+
+        uniq_key = pinfl or (f"id:{sid}" if sid else fname_k)
+        if uniq_key in seen_keys:
+            continue
+        seen_keys.add(uniq_key)
+
+        status = get_student_today_status(item, today_str)
+        if status is None:
+            if pinfl and pinfl in idx["by_pinfl"]:
+                status = idx["by_pinfl"][pinfl]
+            elif sid and int(sid) in idx["by_sid"]:
+                status = idx["by_sid"][int(sid)]
+            elif (fname_k, target_a) in idx["by_name_act"]:
+                status = idx["by_name_act"][(fname_k, target_a)]
+            elif fname_k in idx["by_name"]:
+                status = idx["by_name"][fname_k]
+
+        already_passed_today = (
+            status == 2
+            or (pinfl and pinfl in idx["passed_today_pinfl"])
+            or (sid and int(sid) in idx["passed_today_sid"])
+            or (fname_k in idx["passed_today_name"])
+        )
+
+        if already_passed_today:
+            passed.append(full_name)
         else:
-            if full_name not in missing:
-                missing.append(full_name)
+            missing.append(full_name)
 
     return {"passed": passed, "missing": missing}
 
@@ -433,6 +494,7 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
     now = datetime.now(TZ)
     today_weekday = now.isoweekday()
     today_str = now.strftime("%Y-%m-%d")
+    now_hhmm = now.strftime("%H:%M")
 
     groups, attendances, students, synced_at = fetch_kelajak_dataset(filial.kelajak_token or "", now)
     idx = build_indexes(groups, attendances, students, today_str)
@@ -444,15 +506,19 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
         for lesson in teacher.get("lessons") or []:
             if today_weekday not in (lesson.get("day") or []):
                 continue
-            todays_lessons.append((str(lesson.get("startTime") or "")[:5], t_id, t_name, lesson))
+            s_hhmm = str(lesson.get("startTime") or "")[:5]
+            todays_lessons.append((s_hhmm, t_id, t_name, lesson))
 
     todays_lessons.sort(key=lambda item: (item[0], norm_key(item[3].get("studentGroupName"))))
+
+    started_lessons = [item for item in todays_lessons if not item[0] or item[0] <= now_hhmm]
+    target_lessons = started_lessons if started_lessons else todays_lessons
 
     blocks = []
     total_passed = 0
     total_missing = 0
 
-    for _, t_id, t_name, lesson in todays_lessons:
+    for _, t_id, t_name, lesson in target_lessons:
         stats = match_students_for_lesson(idx, t_id, lesson, today_str)
         passed = stats["passed"]
         missing = stats["missing"]
