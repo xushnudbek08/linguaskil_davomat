@@ -6,6 +6,7 @@ from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from main.models import Filial
+from main.sqlite_bridge import sync_payload_to_sqlite
 
 TZ = ZoneInfo("Asia/Tashkent")
 
@@ -99,6 +100,8 @@ def extension_sync_view(request):
         Filial.objects.filter(is_active=True).update(kelajak_token=token)
 
     snap = save_kelajak_snapshot(body)
+    db_sync = sync_payload_to_sqlite({**snap, "token": token})
+
     return _cors(
         JsonResponse(
             {
@@ -107,6 +110,7 @@ def extension_sync_view(request):
                 "groups_count": len(snap["groups"]),
                 "attendances_count": len(snap["attendances"]),
                 "students_count": len(snap["students"]),
+                "db_sync": db_sync,
             }
         )
     )

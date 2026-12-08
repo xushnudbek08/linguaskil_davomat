@@ -6,6 +6,7 @@ import zlib
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
+from django.apps import apps
 from main.models import Filial, NotificationLog
 from main.extension_sync import load_kelajak_snapshot
 from bot.buttons import all_report_inline_kb, group_alert_inline_kb
@@ -61,6 +62,179 @@ def get_active_filial_for_chat(chat_id: int):
     qs = Filial.objects.filter(telegram_chat_id=chat_id, is_active=True)
     with_token = qs.exclude(kelajak_token__isnull=True).exclude(kelajak_token="").first()
     return with_token or qs.first()
+
+
+def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
+    """Django SQLite bazasidan o'quvchilar, guruhlar va bugungi davomatni o'qiydi."""
+    today_date = now.date()
+    today_str = now.strftime("%Y-%m-%d")
+    day_keys = {str(now.day), f"{now.day:02d}", today_str}
+
+    groups_out: list[dict] = []
+    attendances_out: list[dict] = []
+    students_out: list[dict] = []
+
+    try:
+        main_models = list(apps.get_app_config("main").get_models())
+    except Exception:
+        return [], [], []
+
+    def _belongs_to_filial(obj) -> bool:
+        if not filial:
+            return True
+        if hasattr(obj, "filial_id") and obj.filial_id and obj.filial_id != filial.id:
+            return False
+        st = getattr(obj, "student", None)
+        if st is not None and hasattr(st, "filial_id") and st.filial_id and st.filial_id != filial.id:
+            return False
+        return True
+
+    def _obj_name(obj) -> str:
+        for attr in ("full_name", "fullName", "name", "title"):
+            val = getattr(obj, attr, None)
+            if val:
+                return norm_space(val)
+        parts = [
+            norm_space(getattr(obj, "last_name", "") or getattr(obj, "lastName", "")),
+            norm_space(getattr(obj, "first_name", "") or getattr(obj, "firstName", "")),
+            norm_space(getattr(obj, "middle_name", "") or getattr(obj, "middleName", "")),
+        ]
+        return norm_space(" ".join(p for p in parts if p))
+
+    def _related_group_and_activity(obj) -> tuple[int | None, str, str]:
+        gid = None
+        gname = ""
+        aname = ""
+        for attr in ("group", "student_group", "subject", "activity", "extra_activity", "course"):
+            rel = getattr(obj, attr, None)
+            if rel is not None and not isinstance(rel, (str, int, float, bool)):
+                if gid is None and getattr(rel, "id", None):
+                    gid = int(rel.id)
+                rname = _obj_name(rel)
+                if rname and not gname:
+                    gname = rname
+                rel_act = getattr(rel, "extra_activity_name", None) or getattr(rel, "activity_name", None)
+                if rel_act and not aname:
+                    aname = norm_space(rel_act)
+        for attr in ("group_name", "student_group_name", "fan", "subject_name"):
+            val = getattr(obj, attr, None)
+            if val and not gname:
+                gname = norm_space(val)
+        for attr in ("extra_activity_name", "activity_name", "fan", "subject_name"):
+            val = getattr(obj, attr, None)
+            if val and not aname:
+                aname = norm_space(val)
+        if not aname and gname:
+            aname = gname
+        return gid, gname, aname
+
+    for model in main_models:
+        if model in (Filial, NotificationLog):
+            continue
+        field_names = {f.name for f in model._meta.get_fields() if hasattr(f, "name")}
+
+        # 1) Davomat yozuvlari modeli (masalan Attendance / DailyAttendance)
+        date_field = next((f for f in ("date", "lesson_date", "attendance_date", "marked_at") if f in field_names), None)
+        status_field = next((f for f in ("status", "attendance_status", "state") if f in field_names), None)
+        if date_field and status_field and ("student" in field_names or "full_name" in field_names or "name" in field_names):
+            qs = model.objects.all()
+            if "student" in field_names:
+                qs = qs.select_related("student")
+            try:
+                rows = list(qs.filter(**{date_field: today_date}))
+            except Exception:
+                rows = [r for r in qs if str(getattr(r, date_field, "")).startswith(today_str)]
+
+            for row in rows:
+                if not _belongs_to_filial(row):
+                    continue
+                st = getattr(row, "student", None) or row
+                full_name = _obj_name(st)
+                if not full_name:
+                    continue
+                raw_status = getattr(row, status_field, None)
+                try:
+                    status_int = int(raw_status) if raw_status is not None else None
+                except (ValueError, TypeError):
+                    status_int = 2 if str(raw_status).lower() in ("present", "kelgan", "true", "2") else None
+
+                gid, gname, aname = _related_group_and_activity(st)
+                if not gname and not aname:
+                    gid, gname, aname = _related_group_and_activity(row)
+
+                pinfl = norm_space(getattr(st, "pinfl", "") or getattr(row, "pinfl", ""))
+                sid = getattr(st, "kelajak_id", None) or getattr(st, "student_id", None) or getattr(st, "id", None)
+
+                attendances_out.append({
+                    "studentId": sid,
+                    "pinfl": pinfl,
+                    "fullName": full_name,
+                    "studentGroupId": gid,
+                    "studentGroupName": gname,
+                    "extraActivityName": aname,
+                    "dayAttendanceDTOs": (
+                        [{"markedAt": today_str, "attendanceStatus": status_int}]
+                        if status_int is not None else []
+                    ),
+                })
+
+        # 2) O'quvchilar modeli (Student)
+        elif any(f in field_names for f in ("full_name", "fullName", "first_name")) and not date_field:
+            for st in model.objects.all():
+                if not _belongs_to_filial(st):
+                    continue
+                full_name = _obj_name(st)
+                if not full_name:
+                    continue
+                gid, gname, aname = _related_group_and_activity(st)
+                pinfl = norm_space(getattr(st, "pinfl", ""))
+                sid = getattr(st, "kelajak_id", None) or getattr(st, "student_id", None) or getattr(st, "id", None)
+
+                # Agar o'quvchi modelining o'zida JSON kunlik davomat maydoni bo'lsa
+                day_status = None
+                for jfield in ("days", "attendance", "attendances", "daily_statuses", "month_data"):
+                    jval = getattr(st, jfield, None)
+                    if isinstance(jval, dict):
+                        for dk in day_keys:
+                            if dk in jval and jval[dk] is not None:
+                                try:
+                                    day_status = int(jval[dk])
+                                except (ValueError, TypeError):
+                                    pass
+                                break
+
+                entry = {
+                    "studentId": sid,
+                    "pinfl": pinfl,
+                    "fullName": full_name,
+                    "studentGroupId": gid,
+                    "studentGroupName": gname,
+                    "extraActivityName": aname,
+                    "dayAttendanceDTOs": (
+                        [{"markedAt": today_str, "attendanceStatus": day_status}]
+                        if day_status is not None else []
+                    ),
+                }
+                students_out.append(entry)
+                if day_status is not None or gname or aname:
+                    attendances_out.append(entry)
+
+        # 3) Guruh / Fan modeli
+        elif "name" in field_names and not status_field:
+            for grp in model.objects.all():
+                if not _belongs_to_filial(grp):
+                    continue
+                gname = _obj_name(grp)
+                if not gname:
+                    continue
+                groups_out.append({
+                    "id": getattr(grp, "kelajak_id", None) or grp.id,
+                    "name": gname,
+                    "teacherId": getattr(grp, "teacher_id", 0) or 0,
+                    "studentCount": getattr(grp, "student_count", None) or 1,
+                })
+
+    return groups_out, attendances_out, students_out
 
 
 def get_groups_from_api(token: str) -> list:
@@ -145,41 +319,30 @@ def get_today_attendances(token: str, now: datetime, extra_filter: list | None =
         )
 
 
-def fetch_kelajak_dataset(token: str, now: datetime) -> tuple[list, list, list, str]:
-    snap = load_kelajak_snapshot()
+def fetch_kelajak_dataset(token: str, now: datetime, filial=None) -> tuple[list, list, list, str]:
+    db_groups, db_attendances, db_students = load_sqlite_dataset(filial, now)
+    snap = load_kelajak_snapshot() or {}
+    synced_at = snap.get("synced_at") or ""
 
-    if get_proxies() or not snap:
-        try:
-            groups = get_groups_from_api(token)
-            attendances = get_today_attendances(token, now)
-            students = []
-            try:
-                res = post_api(
-                    f"{KELAJAK_API}/Student/GetAllStudents",
-                    kelajak_headers(token),
-                    {"pageIndex": 0, "pageSize": 1000, "filter": []},
-                )
-                if res.ok:
-                    data = res.json()
-                    students = data if isinstance(data, list) else (data.get("items") or [])
-            except Exception:
-                pass
-            return groups, attendances, students, ""
-        except PermissionError:
-            raise
-        except Exception:
-            if not snap:
-                raise ConnectionError(
-                    "🌐 Server kelajak.uzedu.uz saytiga to‘g‘ridan-to‘g‘ri ulana olmadi.\n"
-                    "Kompyuterdagi Chrome brauzerda kelajak.uzedu.uz sahifasini ochib extension orqali sinxronlang."
-                )
+    if db_attendances or db_students:
+        return (
+            db_groups or snap.get("groups") or [],
+            db_attendances,
+            db_students or snap.get("students") or [],
+            synced_at or "SQLite baza",
+        )
 
-    return (
-        snap.get("groups") or [],
-        snap.get("attendances") or [],
-        snap.get("students") or [],
-        snap.get("synced_at") or "",
-    )
+    if snap.get("attendances"):
+        return (
+            snap.get("groups") or [],
+            snap.get("attendances") or [],
+            snap.get("students") or [],
+            synced_at,
+        )
+
+    groups = get_groups_from_api(token)
+    attendances = get_today_attendances(token, now)
+    return groups, attendances, [], ""
 
 
 def verify_and_fetch_groups(token: str) -> list:
@@ -362,7 +525,7 @@ def match_students_for_lesson(idx: dict, teacher_id: int, lesson: dict, today_st
         roster = idx["by_group_id_att"].get(gid) or idx["students_by_gid"].get(gid) or []
     if not roster and target_g:
         roster = idx["by_group_name_att"].get(target_g) or idx["students_by_gname"].get(target_g) or []
-    if not roster and not target_g:
+    if not roster and target_a:
         roster = idx["by_activity_rows"].get(target_a, [])
 
     passed = []
@@ -496,7 +659,9 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
     today_str = now.strftime("%Y-%m-%d")
     now_hhmm = now.strftime("%H:%M")
 
-    groups, attendances, students, synced_at = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+    groups, attendances, students, synced_at = fetch_kelajak_dataset(
+        filial.kelajak_token or "", now, filial=filial
+    )
     idx = build_indexes(groups, attendances, students, today_str)
 
     todays_lessons = []
@@ -537,7 +702,7 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
         )
 
     if synced_at:
-        blocks[-1] += f"\n\n🔄 <i>Extension sinxron: {html.escape(synced_at)}</i>"
+        blocks[-1] += f"\n\n🔄 <i>Manba sinxron: {html.escape(synced_at)}</i>"
 
     chunks = pack_blocks_into_messages(blocks)
     return chunks, all_report_inline_kb(mode, total_missing, total_passed), None
@@ -556,13 +721,15 @@ def refresh_single_lesson_sync(filial_id: int, teacher_id: int, lesson_idx: int,
     now = datetime.now(TZ)
     today_str = now.strftime("%Y-%m-%d")
 
-    groups, attendances, students, synced_at = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+    groups, attendances, students, synced_at = fetch_kelajak_dataset(
+        filial.kelajak_token or "", now, filial=filial
+    )
     idx = build_indexes(groups, attendances, students, today_str)
     stats = match_students_for_lesson(idx, teacher["id"], lesson, today_str)
 
     text = render_static_lesson_text(teacher["name"], lesson, stats, mode=mode)
     if synced_at:
-        text += f"\n\n🔄 <i>Extension sinxron: {html.escape(synced_at)}</i>"
+        text += f"\n\n🔄 <i>Manba sinxron: {html.escape(synced_at)}</i>"
     kb = group_alert_inline_kb(
         mode,
         filial.id,
@@ -594,7 +761,9 @@ def check_due_lessons_sync():
 
     for filial in filials:
         try:
-            groups, attendances, students, _ = fetch_kelajak_dataset(filial.kelajak_token or "", now)
+            groups, attendances, students, _ = fetch_kelajak_dataset(
+                filial.kelajak_token or "", now, filial=filial
+            )
             idx = build_indexes(groups, attendances, students, today_str)
         except Exception:
             continue
