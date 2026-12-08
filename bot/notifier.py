@@ -64,8 +64,24 @@ def get_active_filial_for_chat(chat_id: int):
     return with_token or qs.first()
 
 
+def _parse_status_value(raw_status) -> int | None:
+    if raw_status is None:
+        return None
+    if isinstance(raw_status, bool):
+        return 2 if raw_status else 0
+    try:
+        return int(raw_status)
+    except (ValueError, TypeError):
+        s = str(raw_status).strip().lower()
+        if s in ("2", "present", "kelgan", "passed", "true", "ha", "bor"):
+            return 2
+        if s in ("0", "1", "absent", "kelmagan", "missing", "false", "yoq", "yo'q"):
+            return 0
+    return None
+
+
 def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
-    """Django SQLite bazasidan o'quvchilar, guruhlar va bugungi davomatni o'qiydi."""
+    """Django SQLite bazasidan o'quvchilar, guruhlar va bugungi davomatni dinamik o'qiydi."""
     today_date = now.date()
     today_str = now.strftime("%Y-%m-%d")
     day_keys = {str(now.day), f"{now.day:02d}", today_str}
@@ -82,15 +98,17 @@ def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
     def _belongs_to_filial(obj) -> bool:
         if not filial:
             return True
-        if hasattr(obj, "filial_id") and obj.filial_id and obj.filial_id != filial.id:
+        if getattr(obj, "filial_id", None) and obj.filial_id != filial.id:
             return False
-        st = getattr(obj, "student", None)
-        if st is not None and hasattr(st, "filial_id") and st.filial_id and st.filial_id != filial.id:
-            return False
+        for f in obj._meta.concrete_fields:
+            if f.is_relation and f.related_model is not None:
+                rel = getattr(obj, f.name, None)
+                if rel is not None and getattr(rel, "filial_id", None) and rel.filial_id != filial.id:
+                    return False
         return True
 
     def _obj_name(obj) -> str:
-        for attr in ("full_name", "fullName", "name", "title"):
+        for attr in ("full_name", "fullName", "fio", "student_name", "name", "title"):
             val = getattr(obj, attr, None)
             if val:
                 return norm_space(val)
@@ -101,29 +119,41 @@ def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
         ]
         return norm_space(" ".join(p for p in parts if p))
 
-    def _related_group_and_activity(obj) -> tuple[int | None, str, str]:
+    def _extract_meta(obj) -> tuple[int | None, str, str]:
         gid = None
         gname = ""
         aname = ""
-        for attr in ("group", "student_group", "subject", "activity", "extra_activity", "course"):
-            rel = getattr(obj, attr, None)
-            if rel is not None and not isinstance(rel, (str, int, float, bool)):
-                if gid is None and getattr(rel, "id", None):
-                    gid = int(rel.id)
-                rname = _obj_name(rel)
-                if rname and not gname:
-                    gname = rname
-                rel_act = getattr(rel, "extra_activity_name", None) or getattr(rel, "activity_name", None)
-                if rel_act and not aname:
-                    aname = norm_space(rel_act)
-        for attr in ("group_name", "student_group_name", "fan", "subject_name"):
+
+        for f in obj._meta.concrete_fields:
+            if not f.is_relation or f.related_model is None or f.related_model is Filial:
+                continue
+            rel = getattr(obj, f.name, None)
+            if rel is None:
+                continue
+            rfields = {rf.name for rf in rel._meta.concrete_fields}
+            # O'quvchi modelini guruh sifatida olmaslik
+            if any(x in rfields for x in ("pinfl", "first_name", "last_name", "full_name")):
+                continue
+            if gid is None and getattr(rel, "id", None):
+                gid = int(rel.id)
+            rname = _obj_name(rel)
+            if rname and not gname:
+                gname = rname
+            for act_attr in ("extra_activity_name", "activity_name", "fan", "subject_name", "direction"):
+                val = getattr(rel, act_attr, None)
+                if val and not aname:
+                    aname = norm_space(val)
+
+        for attr in ("group_name", "student_group_name", "guruh", "group"):
             val = getattr(obj, attr, None)
-            if val and not gname:
+            if isinstance(val, str) and val.strip() and not gname:
                 gname = norm_space(val)
-        for attr in ("extra_activity_name", "activity_name", "fan", "subject_name"):
+
+        for attr in ("extra_activity_name", "activity_name", "fan", "fan_nomi", "subject_name", "subject", "togarak", "course"):
             val = getattr(obj, attr, None)
-            if val and not aname:
+            if isinstance(val, str) and val.strip() and not aname:
                 aname = norm_space(val)
+
         if not aname and gname:
             aname = gname
         return gid, gname, aname
@@ -131,36 +161,77 @@ def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
     for model in main_models:
         if model in (Filial, NotificationLog):
             continue
-        field_names = {f.name for f in model._meta.get_fields() if hasattr(f, "name")}
 
-        # 1) Davomat yozuvlari modeli (masalan Attendance / DailyAttendance)
-        date_field = next((f for f in ("date", "lesson_date", "attendance_date", "marked_at") if f in field_names), None)
-        status_field = next((f for f in ("status", "attendance_status", "state") if f in field_names), None)
-        if date_field and status_field and ("student" in field_names or "full_name" in field_names or "name" in field_names):
+        concrete_fields = list(model._meta.concrete_fields)
+        field_names = {f.name for f in concrete_fields}
+
+        student_fk = next(
+            (
+                f.name for f in concrete_fields
+                if f.is_relation and f.related_model is not None and any(
+                    k in {rf.name for rf in f.related_model._meta.concrete_fields}
+                    for k in ("full_name", "fullName", "first_name", "pinfl")
+                )
+            ),
+            None,
+        )
+
+        date_field = next(
+            (f for f in ("date", "lesson_date", "attendance_date", "marked_at", "created_date", "kun_sana") if f in field_names),
+            None,
+        )
+        has_dmy = ("day" in field_names or "kun" in field_names)
+        status_field = next(
+            (f for f in ("status", "attendance_status", "state", "holat", "is_present", "kelgan") if f in field_names),
+            None,
+        )
+
+        # 1) Davomat jadvali (Attendance / DailyAttendance)
+        if status_field and (date_field or has_dmy) and (student_fk or any(k in field_names for k in ("full_name", "fullName", "name"))):
             qs = model.objects.all()
-            if "student" in field_names:
-                qs = qs.select_related("student")
-            try:
-                rows = list(qs.filter(**{date_field: today_date}))
-            except Exception:
-                rows = [r for r in qs if str(getattr(r, date_field, "")).startswith(today_str)]
+            fk_names = [f.name for f in concrete_fields if f.is_relation and f.related_model is not None]
+            if fk_names:
+                qs = qs.select_related(*fk_names)
+
+            rows = []
+            if date_field:
+                try:
+                    rows = list(qs.filter(**{date_field: today_date}))
+                except Exception:
+                    rows = [r for r in qs if str(getattr(r, date_field, "")).startswith(today_str)]
+            elif has_dmy:
+                flt = {}
+                if "day" in field_names:
+                    flt["day"] = now.day
+                elif "kun" in field_names:
+                    flt["kun"] = now.day
+                if "month" in field_names:
+                    flt["month"] = now.month
+                elif "oy" in field_names:
+                    flt["oy"] = now.month
+                if "year" in field_names:
+                    flt["year"] = now.year
+                elif "yil" in field_names:
+                    flt["yil"] = now.year
+                try:
+                    rows = list(qs.filter(**flt))
+                except Exception:
+                    rows = []
 
             for row in rows:
                 if not _belongs_to_filial(row):
                     continue
-                st = getattr(row, "student", None) or row
+                st = getattr(row, student_fk, None) if student_fk else row
+                if st is None:
+                    continue
                 full_name = _obj_name(st)
                 if not full_name:
                     continue
-                raw_status = getattr(row, status_field, None)
-                try:
-                    status_int = int(raw_status) if raw_status is not None else None
-                except (ValueError, TypeError):
-                    status_int = 2 if str(raw_status).lower() in ("present", "kelgan", "true", "2") else None
 
-                gid, gname, aname = _related_group_and_activity(st)
-                if not gname and not aname:
-                    gid, gname, aname = _related_group_and_activity(row)
+                status_int = _parse_status_value(getattr(row, status_field, None))
+                gid, gname, aname = _extract_meta(row)
+                if not gname and not aname and st is not row:
+                    gid, gname, aname = _extract_meta(st)
 
                 pinfl = norm_space(getattr(st, "pinfl", "") or getattr(row, "pinfl", ""))
                 sid = getattr(st, "kelajak_id", None) or getattr(st, "student_id", None) or getattr(st, "id", None)
@@ -178,29 +249,30 @@ def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
                     ),
                 })
 
-        # 2) O'quvchilar modeli (Student)
-        elif any(f in field_names for f in ("full_name", "fullName", "first_name")) and not date_field:
-            for st in model.objects.all():
+        # 2) O'quvchilar jadvali (Student)
+        elif any(f in field_names for f in ("full_name", "fullName", "first_name")) and not date_field and not has_dmy:
+            qs = model.objects.all()
+            fk_names = [f.name for f in concrete_fields if f.is_relation and f.related_model is not None]
+            if fk_names:
+                qs = qs.select_related(*fk_names)
+
+            for st in qs:
                 if not _belongs_to_filial(st):
                     continue
                 full_name = _obj_name(st)
                 if not full_name:
                     continue
-                gid, gname, aname = _related_group_and_activity(st)
+                gid, gname, aname = _extract_meta(st)
                 pinfl = norm_space(getattr(st, "pinfl", ""))
                 sid = getattr(st, "kelajak_id", None) or getattr(st, "student_id", None) or getattr(st, "id", None)
 
-                # Agar o'quvchi modelining o'zida JSON kunlik davomat maydoni bo'lsa
                 day_status = None
-                for jfield in ("days", "attendance", "attendances", "daily_statuses", "month_data"):
+                for jfield in ("days", "attendance", "attendances", "daily_statuses", "month_data", "data"):
                     jval = getattr(st, jfield, None)
                     if isinstance(jval, dict):
                         for dk in day_keys:
                             if dk in jval and jval[dk] is not None:
-                                try:
-                                    day_status = int(jval[dk])
-                                except (ValueError, TypeError):
-                                    pass
+                                day_status = _parse_status_value(jval[dk])
                                 break
 
                 entry = {
@@ -216,10 +288,10 @@ def load_sqlite_dataset(filial, now: datetime) -> tuple[list, list, list]:
                     ),
                 }
                 students_out.append(entry)
-                if day_status is not None or gname or aname:
+                if day_status is not None:
                     attendances_out.append(entry)
 
-        # 3) Guruh / Fan modeli
+        # 3) Guruh / Fan jadvali
         elif "name" in field_names and not status_field:
             for grp in model.objects.all():
                 if not _belongs_to_filial(grp):
@@ -322,9 +394,39 @@ def get_today_attendances(token: str, now: datetime, extra_filter: list | None =
 def fetch_kelajak_dataset(token: str, now: datetime, filial=None) -> tuple[list, list, list, str]:
     db_groups, db_attendances, db_students = load_sqlite_dataset(filial, now)
     snap = load_kelajak_snapshot() or {}
+    snap_att = snap.get("attendances") or []
     synced_at = snap.get("synced_at") or ""
 
-    if db_attendances or db_students:
+    # SQLite davomatida fan/guruh nomi bo'sh bo'lsa, snapshotdan fan/guruh nomlarini to'ldirib olamiz
+    if db_attendances and snap_att:
+        act_by_pinfl = {}
+        act_by_name = {}
+        for item in snap_att:
+            act = norm_space(item.get("extraActivityName"))
+            grp = norm_space(item.get("studentGroupName"))
+            if not act and not grp:
+                continue
+            p = norm_space(item.get("pinfl"))
+            n = norm_key(extract_person_name(item))
+            if p:
+                act_by_pinfl[p] = (act, grp)
+            if n:
+                act_by_name[n] = (act, grp)
+
+        for row in db_attendances:
+            if not row.get("extraActivityName") and not row.get("studentGroupName"):
+                p = norm_space(row.get("pinfl"))
+                n = norm_key(row.get("fullName"))
+                found = act_by_pinfl.get(p) or act_by_name.get(n)
+                if found:
+                    row["extraActivityName"] = found[0]
+                    row["studentGroupName"] = found[1]
+
+    has_mapped_db_att = any(
+        (r.get("extraActivityName") or r.get("studentGroupName")) for r in db_attendances
+    )
+
+    if has_mapped_db_att:
         return (
             db_groups or snap.get("groups") or [],
             db_attendances,
@@ -332,17 +434,20 @@ def fetch_kelajak_dataset(token: str, now: datetime, filial=None) -> tuple[list,
             synced_at or "SQLite baza",
         )
 
-    if snap.get("attendances"):
+    if snap_att:
         return (
-            snap.get("groups") or [],
-            snap.get("attendances") or [],
-            snap.get("students") or [],
+            db_groups or snap.get("groups") or [],
+            snap_att,
+            db_students or snap.get("students") or [],
             synced_at,
         )
 
+    if db_attendances:
+        return db_groups, db_attendances, db_students, "SQLite baza"
+
     groups = get_groups_from_api(token)
     attendances = get_today_attendances(token, now)
-    return groups, attendances, [], ""
+    return groups, attendances, db_students, ""
 
 
 def verify_and_fetch_groups(token: str) -> list:
@@ -649,6 +754,19 @@ def pack_blocks_into_messages(blocks: list[str], max_len: int = 3850) -> list[st
     return chunks
 
 
+def _lesson_matches_weekday(lesson: dict, weekday_int: int) -> bool:
+    days = lesson.get("day") or []
+    if not isinstance(days, (list, tuple, set)):
+        days = [days]
+    for d in days:
+        try:
+            if int(d) == weekday_int:
+                return True
+        except (ValueError, TypeError):
+            pass
+    return False
+
+
 def build_all_report_sync(chat_id: int, mode: str = "missing"):
     filial = get_active_filial_for_chat(chat_id)
     if not filial:
@@ -669,7 +787,7 @@ def build_all_report_sync(chat_id: int, mode: str = "missing"):
         t_id = teacher["id"]
         t_name = teacher["name"]
         for lesson in teacher.get("lessons") or []:
-            if today_weekday not in (lesson.get("day") or []):
+            if not _lesson_matches_weekday(lesson, today_weekday):
                 continue
             s_hhmm = str(lesson.get("startTime") or "")[:5]
             todays_lessons.append((s_hhmm, t_id, t_name, lesson))
@@ -773,7 +891,7 @@ def check_due_lessons_sync():
             t_name = teacher["name"]
 
             for lesson_idx, lesson in enumerate(teacher.get("lessons") or []):
-                if today_weekday not in (lesson.get("day") or []):
+                if not _lesson_matches_weekday(lesson, today_weekday):
                     continue
 
                 s_raw = str(lesson.get("startTime") or "").strip()[:5]
